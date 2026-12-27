@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Tiime UI
 // @namespace    https://github.com/zeldris-pro
-// @version      0.15.1
+// @version      0.15.2
 // @description  Refonte de l'affichage de l'application Tiime (Transactions, Factures envoyées et reçues, Notes de frais, fenêtre Relier), boutons d'année, copier / coller d'une répartition
 // @author       Zeldris
 // @match        https://apps.tiime.fr/*
@@ -79,8 +79,12 @@
   // virement de -4 001 €). Tiime renvoie ensuite cette répartition partielle quand on modifie un commentaire
   // ou un label, et son serveur la refuse : « La répartition par label ne correspond pas au montant ».
   // On complète donc la liste à la lecture, avant que Tiime la reçoive. Rien n'est écrit ici.
+  // Les sous-lignes ajoutées restent masquées à l'écran (masquerHorsFiltre) : le filtre garde son sens.
   const LISTE_TRANSACTIONS = /\/v1\/accounts\/companies\/\d+\/bank_transactions\?/;
   const fetchNatif = window.fetch.bind(window);
+  const FILTRES_LABEL = ['labels', 'label_name', 'has_label'];
+  const filtreLabel = (p) => FILTRES_LABEL.some((k) => p.has(k));
+  let labelsGardes = null; // labels que l'API a gardés sous le filtre en cours ('' = sans label)
   const enCentimes = (v) => Math.round((v || 0) * 100);
   const repartitionPartielle = (t) => !!t.imputations?.length &&
     t.imputations.reduce((s, i) => s + enCentimes(i.amount), 0) !== enCentimes(t.amount);
@@ -105,6 +109,9 @@
       const methode = (args[1]?.method || (args[0] instanceof Request ? args[0].method : 'GET')).toUpperCase();
       if (methode !== 'GET' || !reponse.ok || !LISTE_TRANSACTIONS.test(url)) return reponse;
       const j = await reponse.clone().json();
+      if (filtreLabel(new URL(url).searchParams)) {
+        labelsGardes = new Set((j.transactions || []).flatMap((t) => (t.imputations || []).map((i) => norm(i.label?.name))));
+      }
       const partielles = (j.transactions || []).filter(repartitionPartielle);
       if (!partielles.length) return reponse;
       const signal = args[1]?.signal || undefined;
@@ -220,10 +227,13 @@
     /* Commentaire */
     ${TL} tds-text-cell input { font-size: 12.5px !important; color: var(--tui-muted) !important; }
 
+    /* Filtre de label : les sous-lignes des autres labels restent masquées */
+    ${T} tds-body-row[data-tui-hors-filtre] { display: none !important; }
+
     /* Sous-lignes de ventilation : en retrait et grisées */
     ${TL} tds-body-row:has(app-imputation-row) {
       background-color: var(--tui-sub-bg) !important;
-      min-height: 26px !important;
+      min-height: 30px !important;
     }
     ${TL} tds-body-row:has(app-imputation-row) .tds-font-ellipsed.block {
       color: var(--tui-muted) !important;
@@ -766,6 +776,14 @@
       const l = [...row.querySelectorAll('app-label-select .tds-font-ellipsed')].map((c) => norm(c.textContent)).sort().join('|');
       tags.toggleAttribute('data-tui-dup', CONFIG.masquerTagsDoublons && t !== '' && t === l);
     }
+  }
+
+  // Sous un filtre de label, masque les sous-lignes des autres labels, comme Tiime le fait sans le script
+  function masquerHorsFiltre(row) {
+    if (!row.querySelector('app-imputation-row')) return;
+    const label = norm(row.querySelector('app-label-select .tds-chips .tds-font-ellipsed')?.textContent);
+    const filtre = labelsGardes && filtreLabel(new URLSearchParams(location.search));
+    row.toggleAttribute('data-tui-hors-filtre', !!filtre && !labelsGardes.has(label));
   }
 
   // ---------- Barre des comptes ----------
@@ -1848,6 +1866,7 @@
     planifie = false;
     if (verifierEntree()) return;
     document.querySelectorAll(`${TL} tds-body-row`).forEach(traiterLigne);
+    document.querySelectorAll(`${T} tds-body-row`).forEach(masquerHorsFiltre);
     document.querySelectorAll(`${T} tds-body-row`).forEach(boutonsRepartition);
     bandeauPresse();
     relier();
