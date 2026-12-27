@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Tiime UI
 // @namespace    https://github.com/zeldris-pro
-// @version      0.15.0
+// @version      0.15.1
 // @description  Refonte de l'affichage de l'application Tiime (Transactions, Factures envoyées et reçues, Notes de frais, fenêtre Relier), boutons d'année, copier / coller d'une répartition
 // @author       Zeldris
 // @match        https://apps.tiime.fr/*
 // @grant        none
+// @inject-into  page
 // @run-at       document-start
 // @homepage     https://tiime.zeldris.pro
 // @supportURL   https://github.com/zeldris-pro/tiime-ui/issues
@@ -72,6 +73,54 @@
     location.replace(urlInitiale);
     return;
   }
+
+  // ---------- Répartitions complètes sous un filtre de label ----------
+  // Avec un filtre de label, l'API ne renvoie que les sous-lignes de ce label (par exemple -280 € sur un
+  // virement de -4 001 €). Tiime renvoie ensuite cette répartition partielle quand on modifie un commentaire
+  // ou un label, et son serveur la refuse : « La répartition par label ne correspond pas au montant ».
+  // On complète donc la liste à la lecture, avant que Tiime la reçoive. Rien n'est écrit ici.
+  const LISTE_TRANSACTIONS = /\/v1\/accounts\/companies\/\d+\/bank_transactions\?/;
+  const fetchNatif = window.fetch.bind(window);
+  const enCentimes = (v) => Math.round((v || 0) * 100);
+  const repartitionPartielle = (t) => !!t.imputations?.length &&
+    t.imputations.reduce((s, i) => s + enCentimes(i.amount), 0) !== enCentimes(t.amount);
+
+  // Relit une transaction seule : là, l'API donne toutes ses sous-lignes
+  async function repartitionComplete(base, id, signal) {
+    const r = await fetchNatif(base + '/' + id, {
+      headers: { Authorization: 'Bearer ' + localStorage.getItem('access_token'), Accept: 'application/json', 'tiime-app': 'tiime' },
+      signal,
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const t = await r.json();
+    if (!t.imputations?.length || repartitionPartielle(t)) throw new Error('répartition incomplète');
+    // La liste n'a pas le détail des justificatifs, seulement leur nombre
+    return t.imputations.map(({ documents, invoices, ...i }) => i);
+  }
+
+  window.fetch = async function (...args) {
+    const reponse = await fetchNatif(...args);
+    try {
+      const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+      const methode = (args[1]?.method || (args[0] instanceof Request ? args[0].method : 'GET')).toUpperCase();
+      if (methode !== 'GET' || !reponse.ok || !LISTE_TRANSACTIONS.test(url)) return reponse;
+      const j = await reponse.clone().json();
+      const partielles = (j.transactions || []).filter(repartitionPartielle);
+      if (!partielles.length) return reponse;
+      const signal = args[1]?.signal || undefined;
+      await Promise.all(partielles.map(async (t) => {
+        try {
+          t.imputations = await repartitionComplete(url.split('?')[0], t.id, signal);
+        } catch (e) {
+          console.warn('[Tiime UI] répartition non complétée', t.id, e);
+        }
+      }));
+      return new Response(JSON.stringify(j), { status: reponse.status, statusText: reponse.statusText, headers: reponse.headers });
+    } catch (e) {
+      console.warn('[Tiime UI] liste laissée telle quelle', e);
+      return reponse;
+    }
+  };
 
   // ---------- Styles ----------
   const T = 'app-transactions';
@@ -873,7 +922,8 @@
     const p = new URLSearchParams(location.search);
     p.delete('page');
     try {
-      const r = await fetch(API + societe + '/bank_transactions?' + p, {
+      // Sans compléter les répartitions : sous un filtre de label, le récap ne compte que ce label
+      const r = await fetchNatif(API + societe + '/bank_transactions?' + p, {
         headers: {
           ...enTetes('application/vnd.tiime.bank_transactions.v2+json,application/vnd.tiime.bank_transactions.without_documents+json'),
           Range: 'items=0-4999',
@@ -1565,14 +1615,25 @@
   }
   const signature = (lignes) => lignes.map((l) => (l.label?.id || 0) + ':' + cents(l.amount)).join(',');
 
-  function copier(t) {
+  async function copier(t) {
     if (presse?.source.id === t.id) {
       presse = null;
     } else {
+      let imputations = t.imputations;
+      if (repartitionPartielle(t)) {
+        // Liste filtrée sur un label : on relit toute la répartition avant de la copier
+        try {
+          imputations = await repartitionComplete(API + societeCourante() + '/bank_transactions', t.id);
+        } catch (e) {
+          console.warn('[Tiime UI] répartition non copiée', e);
+          alert('Répartition non copiée : ' + e.message);
+          return;
+        }
+      }
       presse = {
         source: { id: t.id, date: t.transaction_date, nom: t.wording || t.original_wording || '' },
         total: t.amount,
-        lignes: t.imputations.map((i) => ({
+        lignes: imputations.map((i) => ({
           label: i.label ? { id: i.label.id, name: i.label.name, color: i.label.color } : null,
           amount: i.amount,
           comment: i.comment ?? null,
